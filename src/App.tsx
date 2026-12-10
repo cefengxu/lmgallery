@@ -26,7 +26,19 @@ function pageFromHash(): AppPage {
   return 'home';
 }
 
-type GalleryStock = 'pexels' | 'unsplash' | 'google';
+type GalleryStock = 'pexels' | 'unsplash' | 'google' | 'bing' | 'yahoo';
+
+type WebImageEngine = 'google' | 'bing' | 'yahoo';
+
+function isWebImageEngine(value: string): value is WebImageEngine {
+  return value === 'google' || value === 'bing' || value === 'yahoo';
+}
+
+function webImageEngineLabel(engine: WebImageEngine): string {
+  if (engine === 'bing') return 'Bing Images';
+  if (engine === 'yahoo') return 'Yahoo Images';
+  return 'Google Images';
+}
 
 /** 本次搜索响应来源（合并 Lookups 为 mixed） */
 type GalleryImageProvider = GalleryStock | 'mixed';
@@ -58,7 +70,7 @@ function PhotoAttribution({
   item: SearchResult;
   className?: string;
 }) {
-  if (item.stock === 'google') {
+  if (isWebImageEngine(item.stock)) {
     return (
       <p className={cn(sourceAttributionClass, className)}>
         Image from{' '}
@@ -70,7 +82,7 @@ function PhotoAttribution({
         >
           {item.source}
         </a>{' '}
-        via Google Images
+        via {webImageEngineLabel(item.stock)}
       </p>
     );
   }
@@ -205,7 +217,7 @@ function emptyGallerySession(
 }
 
 function providerFromResponse(raw: unknown): GalleryImageProvider {
-  if (raw === 'google') return 'google';
+  if (raw === 'google' || raw === 'bing' || raw === 'yahoo') return raw;
   if (raw === 'unsplash') return 'unsplash';
   if (raw === 'mixed') return 'mixed';
   return 'pexels';
@@ -230,6 +242,10 @@ export default function App() {
   );
   const [archiveSession, setArchiveSession] = useState<GallerySession>(() =>
     emptyGallerySession('google'),
+  );
+  /** 最近一次 Archive 非空成功搜索的引擎。失败或空结果不覆盖。 */
+  const [archiveEngine, setArchiveEngine] = useState<WebImageEngine | null>(
+    null,
   );
   const [selectedImage, setSelectedImage] = useState<SearchResult | null>(null);
   /** 已为当前打开的灯箱 push 过一条 history，关闭时应 history.back 与浏览器后退一致 */
@@ -343,7 +359,7 @@ export default function App() {
 
       const endpoint =
         lane === 'archive'
-          ? '/api/search/google-images'
+          ? '/api/search/serpapi'
           : '/api/search/combined';
 
       patchSession(lane, {
@@ -371,11 +387,15 @@ export default function App() {
         }
 
         if (Array.isArray(data.results) && data.results.length > 0) {
+          const imageProvider = providerFromResponse(data.provider);
+          if (lane === 'archive' && isWebImageEngine(imageProvider)) {
+            setArchiveEngine(imageProvider);
+          }
           patchSession(lane, {
             loading: false,
             error: null,
             results: data.results,
-            imageProvider: providerFromResponse(data.provider),
+            imageProvider,
           });
         } else {
           patchSession(lane, {
@@ -493,7 +513,9 @@ export default function App() {
               {page === 'archive'
                 ? query
                   ? `Archive query: "${query}"`
-                  : 'Licensed web photos — Google Images via SerpApi'
+                  : archiveEngine
+                    ? `Web photos via ${webImageEngineLabel(archiveEngine)} (SerpApi)`
+                    : 'Web photos via SerpApi'
                 : query
                   ? `Refine discovery: "${query}"`
                   : 'Enter destination keyword — Pexels & Unsplash'}
@@ -672,7 +694,11 @@ export default function App() {
             <div className="flex items-center gap-2">
               <div className="w-1.5 h-1.5 rounded-full bg-[#00FF00] shadow-[0_0_8px_#00FF00]"></div>
               <span className="text-[#1A1A1A]">
-                {imageProvider === 'google'
+                {page === 'archive'
+                  ? archiveEngine
+                    ? `Photos via ${webImageEngineLabel(archiveEngine)} (SerpApi)`
+                    : 'Photos via SerpApi'
+                  : imageProvider === 'google'
                   ? 'Photos via Google Images (SerpApi)'
                   : imageProvider === 'mixed'
                     ? 'Photos via Pexels & Unsplash'
@@ -754,8 +780,8 @@ export default function App() {
                 </div>
 
                 <div className="mt-auto opacity-50 text-[9px] uppercase tracking-widest leading-relaxed">
-                  {selectedImage.stock === 'google'
-                    ? 'Images are linked from third-party sites via Google Images (SerpApi, licenses=fmc filter). Verify rights on the source page before commercial use.'
+                  {isWebImageEngine(selectedImage.stock)
+                    ? `Images are linked from third-party sites via ${webImageEngineLabel(selectedImage.stock)} (SerpApi). Verify rights on the source page before commercial use.`
                     : 'Images are hotlinked from Pexels or Unsplash per search. Photographer and platform are credited above; use is subject to each provider\'s license and API guidelines.'}
                 </div>
               </div>

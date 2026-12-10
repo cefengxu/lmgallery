@@ -71,7 +71,7 @@ const SEARCH_COMBINED_PER_PAGE = searchPerPageFromEnv(
   'SEARCH_COMBINED_PER_PAGE',
   { defaultValue: 3, max: 80 },
 );
-/** /api/search/google-images：从 SerpApi 单页结果截取条数（1–100）。 */
+/** /api/search/serpapi：从 SerpApi 单页结果截取条数（1–100）。 */
 const SEARCH_SERPAPI_PER_PAGE = searchPerPageFromEnv('SEARCH_SERPAPI_PER_PAGE', {
   defaultValue: 20,
   max: 100,
@@ -105,8 +105,6 @@ function gstaticThumbUrl(raw: string): URL | null {
   if (!GSTATIC_THUMB_HOSTS.has(parsed.hostname)) return null;
   return parsed;
 }
-const SERPAPI_GOOGLE_IMAGES_JSON_RESTRICTOR =
-  'images_results[].{position,title,source,original,original_width,original_height,link,thumbnail}';
 
 /**
  * 下载/展示主图的最长边上限（像素）。不设或空 = 不强制压缩档位，优先 large2x → large → original。
@@ -135,7 +133,7 @@ function scaledDims(
 }
 
 /** 单张作品的来源 */
-export type GalleryStock = 'pexels' | 'unsplash' | 'google';
+export type GalleryStock = 'pexels' | 'unsplash' | 'google' | 'bing' | 'yahoo';
 
 /** 单次搜索响应层面的来源（合并接口为 mixed） */
 export type GalleryImageProvider = GalleryStock | 'mixed';
@@ -662,21 +660,168 @@ async function runUnsplashGallerySearch(
   }
 }
 
-type SerpApiGoogleImagesResponse = {
-  images_results?: Array<{
-    title?: string;
-    source?: string;
-    original?: string;
-    original_width?: number;
-    original_height?: number;
-    link?: string;
-    thumbnail?: string;
-  }>;
+type SerpApiImageEngine =
+  | 'google_images'
+  | 'google_images_light'
+  | 'bing_images'
+  | 'yahoo_images';
+
+type SerpApiImageHit = {
+  title?: string;
+  source?: string;
+  domain?: string;
+  original?: string;
+  original_width?: number;
+  original_height?: number;
+  size?: string;
+  dimensions?: string;
+  link?: string;
+  thumbnail?: string;
+};
+
+type SerpApiImagesResponse = {
+  images_results?: SerpApiImageHit[];
   error?: string;
 };
 
-/** SerpApi Google Images（Archive）；检索参数除 q 外固定，见 docs/T82.md。 */
-async function runGoogleImagesGallerySearch(
+const SERPAPI_FALLBACK_SIZE = { width: 800, height: 600 };
+
+function trimmedString(raw: unknown): string {
+  return typeof raw === 'string' ? raw.trim() : '';
+}
+
+function serpApiImageEngineFromEnv(): SerpApiImageEngine | null {
+  const raw = process.env.SERPAPI_IMAGE_ENGINE?.trim();
+  if (
+    raw === 'google_images' ||
+    raw === 'google_images_light' ||
+    raw === 'bing_images' ||
+    raw === 'yahoo_images'
+  ) {
+    return raw;
+  }
+  return null;
+}
+
+function isGoogleSerpApiEngine(engine: SerpApiImageEngine): boolean {
+  return engine === 'google_images' || engine === 'google_images_light';
+}
+
+function stockForSerpApiEngine(
+  engine: SerpApiImageEngine,
+): 'google' | 'bing' | 'yahoo' {
+  if (engine === 'bing_images') return 'bing';
+  if (engine === 'yahoo_images') return 'yahoo';
+  return 'google';
+}
+
+function positivePixel(raw: unknown): number | null {
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n <= 0) return null;
+  return n;
+}
+
+/** 接受 `2068×1379`、`3142x4710`、`1280X720`，两侧可有空白。 */
+function parseSerpApiPixelSize(
+  raw: unknown,
+): { width: number; height: number } | null {
+  const text = trimmedString(raw);
+  const match = /^(\d+)\s*[×xX]\s*(\d+)$/.exec(text);
+  if (!match) return null;
+  const width = positivePixel(match[1]);
+  const height = positivePixel(match[2]);
+  if (width == null || height == null) return null;
+  return { width, height };
+}
+
+function hostnameFromAbsoluteUrl(raw: string): string | null {
+  try {
+    const url = new URL(raw);
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
+    return url.hostname || null;
+  } catch {
+    return null;
+  }
+}
+
+function serpApiSourceLabel(
+  engine: SerpApiImageEngine,
+  item: SerpApiImageHit,
+): string {
+  if (isGoogleSerpApiEngine(engine)) {
+    return trimmedString(item.source) || 'Web';
+  }
+  if (engine === 'bing_images') {
+    const domain = trimmedString(item.domain);
+    if (domain) return domain;
+  }
+  return hostnameFromAbsoluteUrl(trimmedString(item.source)) || 'Web';
+}
+
+function serpApiDimensions(
+  engine: SerpApiImageEngine,
+  item: SerpApiImageHit,
+): { width: number; height: number } {
+  if (isGoogleSerpApiEngine(engine)) {
+    const width = positivePixel(item.original_width);
+    const height = positivePixel(item.original_height);
+    if (width != null && height != null) return { width, height };
+    return SERPAPI_FALLBACK_SIZE;
+  }
+  const parsed = parseSerpApiPixelSize(
+    engine === 'bing_images' ? item.size : item.dimensions,
+  );
+  return parsed ?? SERPAPI_FALLBACK_SIZE;
+}
+
+function serpApiRequestParams(
+  engine: SerpApiImageEngine,
+  query: string,
+  apiKey: string,
+): Record<string, string | number> {
+  if (isGoogleSerpApiEngine(engine)) {
+    return {
+      engine,
+      q: query,
+      hl: 'zh-cn',
+      gl: 'cn',
+      image_type: 'photo',
+      imgsz: 'm',
+      imgar: 'w',
+      ijn: 0,
+      json_restrictor:
+        'images_results[].{position,title,source,original,original_width,original_height,link,thumbnail}',
+      api_key: apiKey,
+    };
+  }
+  if (engine === 'bing_images') {
+    return {
+      engine,
+      q: query,
+      photo: 'photo',
+      imagesize: 'medium',
+      aspect: 'wide',
+      mkt: 'zh-CN',
+      count: SEARCH_SERPAPI_PER_PAGE,
+      json_restrictor:
+        'images_results[].{position,title,source,domain,original,size,link,thumbnail}',
+      api_key: apiKey,
+    };
+  }
+  return {
+    engine,
+    p: query,
+    imgty: 'photo',
+    imgsz: 'medium',
+    imga: 'wide',
+    json_restrictor:
+      'images_results[].{position,title,source,original,dimensions,link,thumbnail}',
+    api_key: apiKey,
+  };
+}
+
+/** SerpApi 图搜（Archive）。引擎由 SERPAPI_IMAGE_ENGINE 决定，检索参数除关键词外固定。 */
+async function runSerpApiGallerySearch(
   query: string,
 ): Promise<SearchOk | SearchErr> {
   const trimmed = query.trim();
@@ -695,33 +840,30 @@ async function runGoogleImagesGallerySearch(
       status: 503,
       body: {
         error:
-          'SERPAPI_API_KEY is not set. Add it to .env for Google Images search.',
+          'SERPAPI_API_KEY is not set. Add it to .env for SerpAPI image search.',
       },
     };
   }
 
-  const limit = SEARCH_SERPAPI_PER_PAGE;
+  const engine = serpApiImageEngineFromEnv();
+  if (!engine) {
+    return {
+      ok: false,
+      status: 503,
+      body: {
+        error:
+          'SERPAPI_IMAGE_ENGINE must be google_images, google_images_light, bing_images, or yahoo_images.',
+      },
+    };
+  }
+
+  const stock = stockForSerpApiEngine(engine);
 
   try {
-    const { data } = await axios.get<SerpApiGoogleImagesResponse>(
-      SERPAPI_SEARCH,
-      {
-        params: {
-          engine: 'google_images',
-          q: trimmed,
-          hl: 'zh-cn',
-          gl: 'cn',
-          image_type: 'photo',
-          imgsz: 'm',
-          imgar: 'w',
-          // licenses: 'fmc',
-          ijn: 0,
-          json_restrictor: SERPAPI_GOOGLE_IMAGES_JSON_RESTRICTOR,
-          api_key: apiKey,
-        },
-        timeout: 45_000,
-      },
-    );
+    const { data } = await axios.get<SerpApiImagesResponse>(SERPAPI_SEARCH, {
+      params: serpApiRequestParams(engine, trimmed, apiKey),
+      timeout: 45_000,
+    });
 
     if (typeof data.error === 'string' && data.error.trim()) {
       return {
@@ -734,54 +876,38 @@ async function runGoogleImagesGallerySearch(
     const raw = data.images_results ?? [];
     const results: GallerySearchResultItem[] = [];
     for (const item of raw) {
-      const original =
-        typeof item.original === 'string' ? item.original.trim() : '';
+      const original = trimmedString(item.original);
       if (!original) continue;
 
-      const link =
-        typeof item.link === 'string' && item.link.trim()
-          ? item.link.trim()
-          : original;
-      const w = Number(item.original_width);
-      const h = Number(item.original_height);
-      const width = Number.isFinite(w) && w > 0 ? w : 800;
-      const height = Number.isFinite(h) && h > 0 ? h : 600;
-      const site =
-        typeof item.source === 'string' && item.source.trim()
-          ? item.source.trim()
-          : 'Web';
-      const title =
-        typeof item.title === 'string' && item.title.trim()
-          ? item.title.trim()
-          : site;
+      const link = trimmedString(item.link) || original;
+      const source = serpApiSourceLabel(engine, item);
+      const { width, height } = serpApiDimensions(engine, item);
 
       results.push({
-        title,
+        title: trimmedString(item.title) || source,
         image: original,
-        thumbnail:
-          typeof item.thumbnail === 'string' && item.thumbnail.trim()
-            ? item.thumbnail.trim()
-            : original,
+        thumbnail: trimmedString(item.thumbnail) || original,
         url: link,
         width,
         height,
-        source: site,
-        stock: 'google',
+        source,
+        stock,
         photographerUrl: link,
       });
 
-      if (results.length >= limit) break;
+      if (results.length >= SEARCH_SERPAPI_PER_PAGE) break;
     }
 
-    return { ok: true, query: trimmed, results, provider: 'google' };
+    return { ok: true, query: trimmed, results, provider: stock };
   } catch (error: unknown) {
     const err = error as {
-      message?: string;
       response?: { status?: number; data?: { error?: string } };
     };
-    const detail =
-      err.response?.data?.error || err.message || 'Request failed';
-    console.error('SerpApi Google Images error:', detail);
+    const upstreamError = trimmedString(err.response?.data?.error);
+    console.error(
+      'SerpApi image search error:',
+      upstreamError || err.response?.status || 'Request failed',
+    );
     const status = err.response?.status;
     if (status === 401 || status === 403) {
       return {
@@ -793,7 +919,7 @@ async function runGoogleImagesGallerySearch(
     return {
       ok: false,
       status: 502,
-      body: { error: 'Failed to fetch images from Google Images (SerpApi).' },
+      body: { error: 'Failed to fetch images from SerpApi.' },
     };
   }
 }
@@ -913,13 +1039,13 @@ async function startServer() {
     );
   });
 
-  /** Google Images（SerpApi）：GET/POST，参数形态与 /api/search/pexels 一致 */
-  app.get('/api/search/google-images', async (req, res) => {
+  /** SerpApi 图搜：GET/POST，参数形态与 /api/search/pexels 一致 */
+  app.get('/api/search/serpapi', async (req, res) => {
     const query = (req.query.q as string)?.trim();
     if (!query) {
       return res.status(400).json({ error: 'Missing query parameter q' });
     }
-    const out = await runGoogleImagesGallerySearch(query);
+    const out = await runSerpApiGallerySearch(query);
     if (out.ok === false) {
       return res.status(out.status).json(out.body);
     }
@@ -987,11 +1113,11 @@ async function startServer() {
     }
   });
 
-  app.post('/api/search/google-images', async (req, res) => {
+  app.post('/api/search/serpapi', async (req, res) => {
     const qRaw = parseSearchKeywordBody(
       req.body as { q?: unknown; keyword?: unknown } | undefined,
     );
-    const out = await runGoogleImagesGallerySearch(qRaw);
+    const out = await runSerpApiGallerySearch(qRaw);
     if (out.ok === false) {
       return res.status(out.status).json(out.body);
     }
